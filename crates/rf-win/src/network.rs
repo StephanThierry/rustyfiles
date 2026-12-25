@@ -66,7 +66,7 @@ fn share_kind(ty: u32) -> Option<bool> {
     }
 }
 
-fn list_shares(server: &str) -> std::io::Result<Vec<Share>> {
+pub(crate) fn list_shares(server: &str) -> std::io::Result<Vec<Share>> {
     let w = wide(format!(r"\\{server}"));
     let mut out = Vec::new();
     let mut resume: u32 = 0;

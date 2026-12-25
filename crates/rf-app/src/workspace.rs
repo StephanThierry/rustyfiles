@@ -5034,8 +5034,9 @@ impl Workspace {
         self._addr_task = None;
     }
 
-    /// Folder completions for the address text, computed off the UI thread (network paths can
-    /// be slow); stale answers are dropped with the task.
+    /// Folder completions for the address text: instant history/prefix matches first (so typing
+    /// `\` suggests `\\nas.protek.dk` right away), merged with filesystem and UNC share listings
+    /// computed off the UI thread. Stale answers are dropped with the task.
     fn update_suggestions(&mut self, text: String, cx: &mut Context<Self>) {
         // "@pro": the matching folder aliases
         if text.trim_start().starts_with(crate::aliases::PREFIX) && !text.contains(['\\', '/']) {
@@ -5051,8 +5052,23 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // Show in-memory history matches immediately without touching the disk on the UI thread.
+        self.addr_suggest = crate::folder_history::suggest_prefixes(&crate::folder_history::snapshot_if_loaded(), &expanded, 8);
+        self.addr_sel = None;
+        cx.notify();
         let hidden = cx.global::<crate::settings::Settings>().show_hidden;
-        let work = cx.background_spawn(async move { rf_win::complete::complete_dirs(&expanded, 8, hidden) });
+        let work = cx.background_spawn(async move {
+            let mut merged = crate::folder_history::suggest_prefixes(&crate::folder_history::snapshot(), &expanded, 8);
+            let live = rf_win::complete::complete_dirs(&expanded, 8, hidden);
+            for p in live {
+                let k = p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+                if !merged.iter().any(|m| m.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase() == k) {
+                    merged.push(p);
+                }
+            }
+            merged.truncate(8);
+            merged
+        });
         self._addr_task = Some(cx.spawn(async move |this, cx| {
             let list = work.await;
             let _ = this.update(cx, |ws, cx| {

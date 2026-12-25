@@ -166,6 +166,11 @@ pub fn snapshot() -> Vec<Visit> {
     loaded(&mut STORE.lock()).clone()
 }
 
+/// The folders already in memory without reading the disk, for the address bar's instant type-ahead.
+pub fn snapshot_if_loaded() -> Vec<Visit> {
+    STORE.lock().visits.clone()
+}
+
 /// Reads the file, for [`listed`]. On a worker.
 pub fn load() {
     let on_disk = read_file();
@@ -251,6 +256,53 @@ pub fn rank<'a>(visits: &'a [Visit], q: &str) -> Vec<(i32, &'a Visit)> {
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
     v.into_iter().map(|(m, _, i)| (m, &visits[i])).collect()
+}
+
+/// Prefix suggestions for the address bar from `visits`: for `\` or `\\nas`, yields the next segment
+/// (`\\nas.protek.dk`) as well as the full visited path (`\\nas.protek.dk\software\Install`).
+/// Ordered by recency and visit count, deduplicated case-insensitively without trailing separators.
+pub fn suggest_prefixes(visits: &[Visit], query: &str, limit: usize) -> Vec<PathBuf> {
+    let q = query.trim().replace('/', "\\").to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(bool, i64, u32, PathBuf)> = Vec::new();
+    let mut push = |is_next: bool, v: &Visit, p: PathBuf| {
+        let k = key(&p);
+        if k.is_empty() {
+            return;
+        }
+        if let Some(existing) = ranked.iter_mut().find(|(_, _, _, e)| key(e) == k) {
+            existing.0 |= is_next;
+            existing.1 = existing.1.max(v.last_ms);
+            existing.2 = existing.2.max(v.count);
+        } else {
+            ranked.push((is_next, v.last_ms, v.count, p));
+        }
+    };
+    for v in visits {
+        let full = v.path.to_string_lossy().replace('/', "\\");
+        let full_trimmed = full.trim_end_matches('\\');
+        let full_lower = full_trimmed.to_lowercase();
+        if !full_lower.starts_with(&q) {
+            continue;
+        }
+        // Extract the prefix ending at the next `\` after what the user typed (e.g. `\` -> `\\nas.protek.dk`)
+        let search_from = if full_lower.starts_with(r"\\") && q.len() <= 2 { 2 } else { q.len() };
+        if let Some(rel) = full_trimmed.get(search_from..).and_then(|rest| rest.find('\\')) {
+            let cut = search_from + rel;
+            let next = &full_trimmed[..cut];
+            if !next.is_empty() && next.len() > q.trim_end_matches('\\').len() {
+                push(true, v, PathBuf::from(next));
+            }
+        }
+        if full_trimmed.len() > q.trim_end_matches('\\').len() || q.ends_with('\\') {
+            push(false, v, v.path.clone());
+        }
+    }
+    // Next-segment hints first, then more recent and more frequently visited.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    ranked.into_iter().take(limit).map(|(_, _, _, p)| p).collect()
 }
 
 #[cfg(test)]
@@ -341,5 +393,41 @@ mod tests {
         let before = snapshot().len();
         record(&Location::Path(PathBuf::from("ftp://user:secret@host/share")));
         assert_eq!(snapshot().len(), before);
+    }
+
+    #[test]
+    fn suggest_prefixes_offers_unc_server_and_full_path() {
+        let v = [
+            visit(r"\\nas.protek.dk\software\Install", 20, 3),
+            visit(r"\\nas.protek.dk\software\Tools", 10, 1),
+            visit(r"C:\Users\me\Docs", 30, 5),
+        ];
+        assert_eq!(
+            suggest_prefixes(&v, r"\", 8),
+            vec![
+                PathBuf::from(r"\\nas.protek.dk"),
+                PathBuf::from(r"\\nas.protek.dk\software\Install"),
+                PathBuf::from(r"\\nas.protek.dk\software\Tools"),
+            ]
+        );
+        assert_eq!(
+            suggest_prefixes(&v, r"\\nas", 8),
+            vec![
+                PathBuf::from(r"\\nas.protek.dk"),
+                PathBuf::from(r"\\nas.protek.dk\software\Install"),
+                PathBuf::from(r"\\nas.protek.dk\software\Tools"),
+            ]
+        );
+        assert_eq!(
+            suggest_prefixes(&v, r"\\nas.protek.dk\", 8),
+            vec![
+                PathBuf::from(r"\\nas.protek.dk\software"),
+                PathBuf::from(r"\\nas.protek.dk\software\Install"),
+                PathBuf::from(r"\\nas.protek.dk\software\Tools"),
+            ]
+        );
+        // Case-insensitive dedup and trailing-slash normalization
+        let dup = [visit(r"\\NAS.protek.dk\software\", 5, 1), visit(r"\\nas.protek.dk\software", 25, 2)];
+        assert_eq!(suggest_prefixes(&dup, r"\\nas", 8).len(), 2);
     }
 }
